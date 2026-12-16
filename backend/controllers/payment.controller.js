@@ -5,7 +5,6 @@ const Promo = require('../models/promocode.model');
 const Subscription = require('../models/subscription.model');
 const User = require('../models/user.model');
 const PaymentTransaction = require('../models/paymentTransaction.model');
-const { expireSubscriptionIfNeeded } = require('../utils/subscription.helper');
 const { sendMetaEvent } = require('../services/metaCapi.service');
 
 const successfulStatuses = new Set(['SUCCESS', 'SUCCEEDED', 'PAID', 'COMPLETED', 'CAPTURED']);
@@ -13,7 +12,25 @@ const failedStatuses = new Set(['FAILED', 'FAILURE', 'CANCELLED', 'CANCELED', 'E
 const getValue = (source, ...keys) => keys.map((key) => source?.[key]).find((value) => value !== undefined && value !== null && value !== '');
 const paymentLog = (step, details = {}) => console.log(`[PAYMENT] ${new Date().toISOString()} ${step}`, details);
 
+const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
+
+// The date SabPaisa reports a payment under (its dashboard "Yesterday" and the
+// trans_date column of its export). SabPaisa's txn_id starts with "SP" + the
+// initiation time in epoch ms (SP1797355799784… = 2026-12-15 22:59:59 IST).
+// A bank can confirm hours later ("DEEMED reconciliation"), so the webhook time
+// is not the payment date. Falls back to our own order time.
+const getPaymentDate = (transaction, gatewayPayload = {}) => {
+  const orderAt = new Date(transaction.createdAt || Date.now());
+  const match = /^SP(\d{13})/.exec(String(gatewayPayload?.txn_id || gatewayPayload?.txnId || ''));
+  const gatewayAt = match ? new Date(Number(match[1])) : null;
+  if (gatewayAt && Math.abs(gatewayAt.getTime() - orderAt.getTime()) < SIX_HOURS_MS) return gatewayAt;
+  return orderAt;
+};
+
 // Safe when SabPaisa retries a webhook or the browser checks the same payment twice.
+// Every successful payment becomes a subscription. If the user already has
+// access (e.g. they paid again because the first payment looked stuck and the
+// bank confirmed it later), the new plan starts when their current access ends.
 const activateSubscription = async (transaction, gatewayPayload = {}) => {
   paymentLog('SUBSCRIPTION_ACTIVATION_STARTED', { merchantTxnId: transaction.merchantTxnId, paymentId: transaction.paymentId, userId: transaction.user.toString() });
   const existing = await Subscription.findOne({ paymentId: transaction.paymentId });
@@ -26,17 +43,25 @@ const activateSubscription = async (transaction, gatewayPayload = {}) => {
     return existing;
   }
 
-  let active = await Subscription.findOne({ user: transaction.user, status: 'active' });
-  active = await expireSubscriptionIfNeeded(active);
-  if (active?.status === 'active') throw new Error('User already has an active subscription');
-
   const plan = await Plan.findById(transaction.plan);
   if (!plan) throw new Error('Plan no longer exists');
 
-  const startDate = new Date();
+  const now = new Date();
+  await Subscription.updateMany(
+    { user: transaction.user, status: 'active', endDate: { $lte: now } },
+    { $set: { status: 'expired' } }
+  );
+  const current = await Subscription.findOne({ user: transaction.user, status: 'active', endDate: { $gt: now } })
+    .sort({ endDate: -1 });
+
+  const startDate = current ? new Date(current.endDate) : now;
   const endDate = new Date(startDate);
   endDate.setUTCDate(endDate.getUTCDate() + plan.duration);
-  const subscription = await Subscription.create({
+
+  // createdAt = the SabPaisa payment date, so every admin report (Today,
+  // Yesterday, income, charts) counts the payment on the same day SabPaisa does.
+  const paymentDate = getPaymentDate(transaction, gatewayPayload);
+  const subscription = new Subscription({
     user: transaction.user,
     plan: plan._id,
     status: 'active',
@@ -47,7 +72,13 @@ const activateSubscription = async (transaction, gatewayPayload = {}) => {
     currency: transaction.currency,
     startDate,
     endDate,
+    createdAt: paymentDate,
+    updatedAt: now,
   });
+  await subscription.save({ timestamps: false });
+  if (current) {
+    paymentLog('SUBSCRIPTION_EXTENDED', { merchantTxnId: transaction.merchantTxnId, previousSubscriptionId: current._id.toString(), startDate: startDate.toISOString() });
+  }
 
   if (transaction.promoCode) {
     await Promo.updateOne({ code: transaction.promoCode, isActive: true }, { $inc: { usedCount: 1 } });
@@ -288,4 +319,6 @@ module.exports = {
   verifyPayment,
   sabPaisaWebhook,
   sabPaisaReturn,
+  activateSubscription,
+  getPaymentDate,
 };

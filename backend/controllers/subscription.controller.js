@@ -279,11 +279,12 @@ exports.checkSubscription = async (
       at: new Date().toISOString(),
     });
 
+    // Latest-ending active plan, so a paid extension shows its full access end
     let subscription =
       await Subscription.findOne({
         user: userId,
         status: "active",
-      }).populate("plan");
+      }).sort({ endDate: -1 }).populate("plan");
 
     // auto expire
     subscription =

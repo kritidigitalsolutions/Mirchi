@@ -12,6 +12,14 @@ const connectDB = async () => {
 
     const uri = process.env.MONGO_URI?.trim();
 
+    // Optional DNS override for machines whose resolver cannot answer SRV
+    // lookups (e.g. Node on Windows falling back to 127.0.0.1). Leave
+    // DNS_SERVERS unset in production.
+    const dnsServers = process.env.DNS_SERVERS?.split(",").map((s) => s.trim()).filter(Boolean);
+    if (dnsServers?.length) {
+      require("dns").setServers(dnsServers);
+    }
+
     if (!uri) {
       throw new Error("MONGO_URI is missing in .env");
     }
